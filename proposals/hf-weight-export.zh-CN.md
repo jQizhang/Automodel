@@ -40,26 +40,18 @@ PyTorch 的 `state_dict()` 除了模型权重，还可能包含模块为恢复�
 
 **这里描述的是精度风险。** 舍入损失可以直接验证，尚未据此确认某次训练出现了数值回归。
 
-### 1.3 AutoModel 目前如何处理 HF checkpoint 导出与 refit？
+### 1.3 两条导出路径的核心差异
 
-AutoModel 的 [`Checkpointer.save_model()`](../nemo_automodel/components/checkpoint/checkpointing.py#L810-L836) 负责收集模型状态、转换权重并写出文件。在线 refit 复用的是适配器的 [`convert_single_tensor_to_hf()`](../nemo_automodel/components/checkpoint/state_dict_adapter.py#L145-L158)。它一次转换一项，Checkpointer 在转换前后执行的步骤不会随之运行。
+下表只比较 AutoModel 的 [HF 文件导出流程](../nemo_automodel/components/checkpoint/checkpointing.py#L810-L836)和 refit 调用的[单张量转换接口](../nemo_automodel/components/checkpoint/state_dict_adapter.py#L145-L158)。❌ 表示该入口自身不执行这一步。
 
-下表以全量模型导出 HF safetensors 为例，对照 AutoModel 自身提供的两种能力。
+| 处理步骤 | HF checkpoint 导出 | refit 导出 |
+| :--- | :---: | :---: |
+| 转换 HF 权重名称和布局 | ✅ | ✅ |
+| 无适配器时过滤 `_extra_state` | ✅ | ❌ |
+| 过滤 DeepSeek V4 哈希层的路由偏置 | ✅ | ❌ |
+| 根据原始 HF dtype 和模型声明确定逐参数精度 | ✅ | ❌ |
 
-| 处理步骤 | HF checkpoint 导出 | refit 使用的单张量转换 |
-| --- | --- | --- |
-| 选择输入 | `ModelState.state_dict()` 收集当前进程负责的模型状态。适配器还可以补充状态字典之外的张量 | 只处理调用方传入的名称和张量 |
-| 转换名称和布局 | [有适配器时调用 `to_hf()`](../nemo_automodel/components/checkpoint/checkpointing.py#L3261-L3270)，可以同时查看多项输入。无适配器时沿用原字典 | 由模型适配器返回零到多个 HF 名称和张量。无适配器时，没有这个转换入口 |
-| 过滤 `_extra_state` | 有适配器时传入排除规则。无论有无适配器，写入前都按 `_extra_state` 后缀再过滤一次 | 具体适配器可以处理传入的 `exclude_key_regex`，接口本身没有独立于适配器的过滤步骤 |
-| 应用模型特有规则 | `to_hf()` 可以在遍历前后处理整份字典，例如过滤 DeepSeek V4 哈希层的路由偏置 | 能复用专家拆分和重命名逻辑，但会绕过仅在 `to_hf()` 遍历前后执行的检查 |
-| 决定输出精度 | [按 HF 名称建表](../nemo_automodel/components/checkpoint/checkpointing.py#L2399-L2421)，结合参考文件头和适配器声明。[合并文件时](../nemo_automodel/components/checkpoint/_backports/consolidate_hf_safetensors.py#L139-L186)，表中标为 FP32 的浮点权重优先保留 FP32 | 返回模型转换后的张量。适配器可以[自行调整部分参数的精度](../nemo_automodel/components/models/nemotron_v3/state_dict_adapter.py#L381-L410)，但此调用不会自动读取参考文件或应用 Checkpointer 的精度表 |
-| 准备输出 | 根据转换后的状态字典建立文件分片索引和精度映射 | 只返回本次转换的名称和张量。调用方需据此记录发送顺序、形状和 dtype |
-
-**元数据也要和实际输出一致。** 适配器已有的 [`get_hf_state_dict_keys()`](../nemo_automodel/components/checkpoint/state_dict_adapter.py#L159-L175) 用 `meta` 张量调用 `to_hf()`，只返回键名。如果整表和逐项转换的过滤规则不同，用这份键名列表预告发送内容，就可能漏掉逐项转换实际产出的权重。
-
-**哪些差异应该保留？** 以 Qwen3.8 Flash Next 的冻结 FP8 查找表为例，AutoModel 保存模型时会[补写这张表及其缩放因子](../nemo_automodel/components/models/qwen3_8_flash_next/state_dict_adapter.py#L272-L285)，让 checkpoint 可以独立加载。这张表[不参与训练和 refit](../nemo_automodel/components/models/qwen3_8_flash_next/engram.py#L1112-L1119)，推理端已经加载后，无需每轮重发。两条路径可以选择不同的输入，但对于共同导出的权重，应复用相同的过滤、名称、布局和模型精度要求。
-
-> **备注｜NeMo RL 当前的临时修复**　在主模型的常规全量 refit 路径中，[准备元数据](https://github.com/NVIDIA-NeMo/RL/blob/67bb712110483c35276e0c7183a9e3137e15f12a/nemo_rl/models/policy/workers/automodel_policy_worker.py#L2014-L2039)和[生成待发送权重](https://github.com/NVIDIA-NeMo/RL/blob/67bb712110483c35276e0c7183a9e3137e15f12a/nemo_rl/models/policy/workers/automodel_policy_worker.py#L410-L449)都使用 [`_refit_state_items()`](https://github.com/NVIDIA-NeMo/RL/blob/67bb712110483c35276e0c7183a9e3137e15f12a/nemo_rl/models/policy/workers/automodel_policy_worker.py#L146-L167) 遍历状态字典。它在聚合前跳过名称最后一段恰为 `_extra_state` 的项，因此无适配器的模型也能过滤这些状态。
+> **备注**　NeMo RL 目前在[聚合前过滤 `_extra_state`](https://github.com/NVIDIA-NeMo/RL/blob/67bb712110483c35276e0c7183a9e3137e15f12a/nemo_rl/models/policy/workers/automodel_policy_worker.py#L146-L167)，主模型的元数据和待发送权重都使用这项临时修复。
 
 ## 2. AutoModel 如何复用现有的 checkpoint 逻辑
 
@@ -149,6 +141,8 @@ def get_hf_dtype_mapping(
 单张量转换由适配器负责。公开接口接收权重流，模型可以自行控制拆分和输出顺序。首版由适配器显式声明支持流式转换，仅有单张量方法不足以证明支持。例如 [ERNIE 5.5](../nemo_automodel/components/models/ernie5_5/state_dict_adapter.py#L573-L589) 需要合并 K/V 投影，应在初始化时报告不支持，保留原有路径。不能等发送到一半再回退到整表转换。
 
 ### 初始化和每轮更新分别做什么
+
+现有 [`get_hf_state_dict_keys()`](../nemo_automodel/components/checkpoint/state_dict_adapter.py#L159-L175) 用 `meta` 张量调用 `to_hf()`，只返回键名。若整表和逐项转换的过滤规则不同，预告的键名就可能与实际发送的权重不一致。
 
 需要预先声明接收缓冲区的框架，可以在已有的元数据遍历中使用同一个导出入口。示例中的 `metadata_inputs` 和 `current_weights` 是两次独立的输入，`send` 代表下游传输。
 
