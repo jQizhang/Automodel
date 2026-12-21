@@ -12,11 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from safetensors.torch import load_file, save_file
 
+from nemo_automodel.components.checkpoint._backports.consolidate_hf_safetensors import consolidate_safetensors_files
+from nemo_automodel.components.checkpoint._backports.hf_utils import CUSTOM_METADATA_KEY
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.deepseek_v4.config import DeepseekV4Config
 from nemo_automodel.components.models.deepseek_v4.state_dict_adapter import (
@@ -509,6 +513,11 @@ def test_stream_hf_weights_matches_v4_layout_and_protects_gate():
         "model.layers.0.mlp.gate.e_score_correction_bias": bias,
         "model.layers.1.mlp.gate.e_score_correction_bias": bias,
         "model.layers.1.attn_hc.base": bias,
+        "model.layers.1.ffn_hc.fn": bias,
+        "model.hc_head.hc_scale": bias,
+        "model.layers.1.self_attn.sinks_param.weight": bias,
+        "model.layers.1.self_attn.compressor.ape_param.weight": bias,
+        "model.layers.1.self_attn.compressor.indexer.ape_param.weight": bias,
         "model.layers.1.mlp.experts.gate_and_up_projs": experts,
         "model.layers.1.mlp.experts.down_projs": experts[:, :, :2].transpose(1, 2),
     }
@@ -516,8 +525,16 @@ def test_stream_hf_weights_matches_v4_layout_and_protects_gate():
     exported = model.state_dict_adapter.to_hf({k: v for k, v in state.items() if v is not None})
     assert list(stream) == list(exported)
     assert "layers.0.ffn.gate.bias" not in stream
-    protected = {"layers.1.ffn.gate.bias", "layers.1.hc_attn_base"}
-    assert model.state_dict_adapter.forced_hf_dtype_mapping(exported) == dict.fromkeys(protected, "float32")
+    protected = {
+        "layers.1.ffn.gate.bias",
+        "layers.1.hc_attn_base",
+        "layers.1.hc_ffn_fn",
+        "hc_head_scale",
+        "layers.1.attn.attn_sink",
+        "layers.1.attn.compressor.ape",
+        "layers.1.attn.indexer.compressor.ape",
+    }
+    assert model.state_dict_adapter.forced_hf_dtype_mapping(exported) == dict.fromkeys(protected, "F32")
     for key in protected:
         torch.testing.assert_close(stream[key], bias, atol=0, rtol=0)
     for i in range(4):
@@ -539,3 +556,49 @@ def test_stream_hf_weights_matches_v4_layout_and_protects_gate():
     del model.state_dict_adapter
     with pytest.raises(ValueError, match="missing adapter"):
         export_hf_weights(model)
+
+
+@pytest.mark.parametrize("disk,runtime", [(0, 1), (1, 0), (0, 0), (None, 1)])
+def test_stream_hash_layer_count(tmp_path, disk, runtime):
+    adapter = _make_adapter(num_hash_layers=runtime)
+    adapter.config._name_or_path = str(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({} if disk is None else {"num_hash_layers": disk}))
+    if disk is not None and disk != runtime:
+        with pytest.raises(ValueError, match="num_hash_layers"):
+            adapter._hf_export_rules()
+    else:
+        assert adapter._hf_export_rules().drop("layers.0.ffn.gate.bias") == bool(runtime)
+
+
+def test_v4_consolidated_hf_precision(tmp_path):
+    adapter = _make_adapter(num_hash_layers=1)
+    protected = [
+        "layers.1.ffn.gate.bias",
+        "layers.1.hc_attn_base",
+        "layers.1.hc_ffn_scale",
+        "layers.1.hc_attn_fn",
+        "hc_head_fn",
+        "hc_head_base",
+        "hc_head_scale",
+        "layers.1.attn.attn_sink",
+        "layers.1.attn.compressor.ape",
+        "layers.1.attn.indexer.compressor.ape",
+    ]
+    ordinary = "layers.1.ffn.gate.weight"
+    weights = {k: torch.tensor([1.0009765625]) for k in [*protected, ordinary]}
+    metadata = {k: {"saved_offsets": [0]} for k in weights}
+    filename = "model-00001-of-00001.safetensors"
+    target = tmp_path / "output"
+    target.mkdir()
+    save_file(weights, tmp_path / filename, metadata={CUSTOM_METADATA_KEY: json.dumps(metadata)})
+    consolidate_safetensors_files(
+        input_dir=str(tmp_path),
+        output_dir=str(target),
+        fqn_to_index_mapping=dict.fromkeys(weights, 1),
+        cast_dtype=torch.bfloat16,
+        fqn_to_dtype_mapping=adapter.forced_hf_dtype_mapping(weights),
+    )
+    output = load_file(target / filename)
+    for key in protected:
+        torch.testing.assert_close(output[key], weights[key], atol=0, rtol=0)
+    torch.testing.assert_close(output[ordinary], weights[ordinary].bfloat16())

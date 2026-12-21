@@ -576,6 +576,11 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
         if placeholder.device.type != "meta":
             self.reset_parameters()
 
+    @property
+    def owner_sharded_weight(self) -> DTensor | None:
+        """The live row-sharded table for consumers that must avoid full_tensor()."""
+        return self.weight if isinstance(self.weight, DTensor) else None
+
     def parallelize_weight(self, fsdp_mesh: DeviceMesh) -> nn.Parameter:
         """Represent the already-local owner shard as one global DTensor.
 

@@ -604,7 +604,7 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
                     hf_state_dict[hf_key] = hf_val
         return hf_state_dict
 
-    def _checkpoint_num_hash_layers(self) -> int:
+    def _checkpoint_num_hash_layers(self) -> int | None:
         """Read ``num_hash_layers`` directly from the checkpoint's config.json.
 
         We cannot rely on ``self.config.num_hash_layers`` alone: a YAML can
@@ -619,23 +619,20 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
 
         ckpt_path = getattr(self.config, "_name_or_path", None) or getattr(self.config, "name_or_path", None)
         if not ckpt_path:
-            return 0
-        cfg_json = _os.path.join(ckpt_path, "config.json")
-        if not _os.path.isfile(cfg_json):
-            return 0
+            return None
         try:
-            with open(cfg_json) as f:
-                data = _json.load(f)
-        except Exception:
-            return 0
-        return int(data.get("num_hash_layers", 0) or 0)
+            with open(_os.path.join(ckpt_path, "config.json")) as f:
+                count = _json.load(f).get("num_hash_layers")
+        except (OSError, ValueError):
+            return None
+        return int(count) if count is not None else None
 
     def _hash_layer_count(self) -> int:
         # Visual tokens use score-based routing even in hash layers.
         if getattr(self.config, "vision_n_layers", 0):
             return 0
         count = self._checkpoint_num_hash_layers()
-        return count if count > 0 else int(getattr(self.config, "num_hash_layers", 0) or 0)
+        return count if count is not None else int(self.config.num_hash_layers or 0)
 
     @staticmethod
     def _is_hash_bias(key: str, count: int) -> bool:
@@ -650,11 +647,17 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
     def _requires_fp32(self, key: str) -> bool:
         if key.startswith("model."):
             key = self._internal_key_to_hf(key)
-        return bool(re.fullmatch(r"layers\.\d+\.(ffn\.gate\.bias|hc_(attn|ffn)_(base|scale))", key))
+        return bool(
+            re.fullmatch(
+                r"hc_head_(fn|base|scale)|layers\.\d+\.(ffn\.gate\.bias|hc_(attn|ffn)_(fn|base|scale)"
+                r"|attn\.attn_sink|attn\.(indexer\.)?compressor\.ape)",
+                key,
+            )
+        )
 
     def forced_hf_dtype_mapping(self, state_dict: dict[str, Any]) -> dict[str, str]:
-        """Preserve full-precision routing and hyper-connection state in HF files."""
-        return {key: "float32" for key in state_dict if self._requires_fp32(key)}
+        """Preserve FP32 routing, attention and hyper-connection parameters in HF files."""
+        return {key: "F32" for key in state_dict if self._requires_fp32(key)}
 
     def _hf_export_rules(self) -> _ExportRules:
         if self.expert_storage_format != "bf16" or getattr(self.config, "vision_n_layers", 0):

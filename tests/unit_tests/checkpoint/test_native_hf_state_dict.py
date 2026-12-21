@@ -25,6 +25,7 @@ from safetensors.torch import load_file
 from transformers import AutoModelForCausalLM, PreTrainedModel
 
 from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
+from nemo_automodel.components._peft.osft import OSFTConfig, apply_osft
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig
 from nemo_automodel.components.checkpoint.hf_export import export_hf_weights
@@ -186,3 +187,12 @@ def test_module_metadata_and_persistent_buffer(model_pair, tmp_path, tie_word_em
         stored.update(load_file(path))
     assert "model._extra_state" not in stored
     torch.testing.assert_close(stored["keep_extra_state"], streamed["keep_extra_state"])
+
+
+@pytest.mark.parametrize("tie_word_embeddings", [False])
+def test_streaming_rejects_osft_before_state_dict_hooks(model_pair, tie_word_embeddings):
+    model, _, _ = model_pair
+    apply_osft(model, OSFTConfig(target_modules=["*.q_proj"]))
+    with patch.object(model, "state_dict", side_effect=AssertionError("OSFT hook ran during preflight")):
+        with pytest.raises(ValueError, match="OSFT"):
+            export_hf_weights(model)

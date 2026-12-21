@@ -57,6 +57,10 @@ def _prepare_hf_weights(model: nn.Module, dtype: torch.dtype | None) -> tuple[_E
     ):
         raise ValueError("Streaming HF export requires a complete model, not a pipeline stage")
 
+    # OSFT state-dict hooks can gather factors before the first exported weight.
+    if any(name.rpartition(".")[2].startswith("osft_") for name, _ in model.named_parameters()):
+        raise ValueError("Streaming HF export does not support OSFT")
+
     sources: list[_Weight] = []
     for name, value in model.state_dict(keep_vars=True).items():
         if is_module_extra_state(name) or rules.drop(name):
@@ -81,6 +85,16 @@ def _prepare_hf_weights(model: nn.Module, dtype: torch.dtype | None) -> tuple[_E
     if not sources:
         raise ValueError("HF export requires a nonempty model")
     return rules, sources
+
+
+def inspect_hf_export_sources(model: nn.Module, *, dtype: torch.dtype | None = None) -> tuple[str, list[_Weight]]:
+    """Return the validated layout and ordered local sources before DTensor materialization.
+
+    Callers can compare source metadata across workers before iterating the export.
+    The returned tensors reference live model state and must stay local.
+    """
+    _, sources = _prepare_hf_weights(model, dtype)
+    return model.ModelCapabilities.hf_export_layout, sources
 
 
 def _convert_one(name: str, source: Tensor, rules: _ExportRules, dtype: torch.dtype | None) -> Iterator[_Weight]:
