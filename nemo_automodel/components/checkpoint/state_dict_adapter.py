@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
+from nemo_automodel.shared.parameter_names import MODULE_EXTRA_STATE_REGEX, is_module_extra_state
+
 if TYPE_CHECKING:
     from torch.distributed.device_mesh import DeviceMesh
 
@@ -170,8 +172,9 @@ class StateDictAdapter(ABC):
         shape_only_state = {
             key: torch.empty_like(value, device="meta") if isinstance(value, torch.Tensor) else value
             for key, value in state_dict.items()
+            if not is_module_extra_state(key)
         }
-        return list(self.to_hf(shape_only_state, exclude_key_regex=r".*_extra_state.*", quantization=False))
+        return list(self.to_hf(shape_only_state, exclude_key_regex=MODULE_EXTRA_STATE_REGEX, quantization=False))
 
     def map_peft_target_module_to_hf(self, name: str, *, v4_compatible: bool = False) -> str:
         """Translate a PEFT target-module name to the HuggingFace layout.

@@ -33,6 +33,8 @@ import torch
 import torch.distributed.checkpoint as dcp
 import yaml
 
+from nemo_automodel.shared.parameter_names import MODULE_EXTRA_STATE_REGEX, is_module_extra_state
+
 try:
     import multistorageclient as msc
 
@@ -293,9 +295,7 @@ def _get_task_head_keys(model: nn.Module, state_dict_keys: Iterable[str]) -> lis
     # FSDP2 swaps in a generated subclass, so match any class in the MRO.
     if not checkpoint_architectures or any(cls.__name__ in checkpoint_architectures for cls in type(unwrapped).__mro__):
         return []
-    return sorted(
-        key for key in state_dict_keys if not key.startswith(f"{prefix}.") and not key.endswith("_extra_state")
-    )
+    return sorted(key for key in state_dict_keys if not key.startswith(f"{prefix}.") and not is_module_extra_state(key))
 
 
 def _normalize_dtype_mapping_to_state_dict_keys(
@@ -828,7 +828,7 @@ class Checkpointer:
             state_dict.update(_adapter_tensors_outside_state_dict(model_state.model[0]))
         if self.config.model_save_format == SerializationFormat.SAFETENSORS:
             # Module metadata (e.g. Transformer Engine state) is not part of HF weights.
-            state_dict = {key: value for key, value in state_dict.items() if not key.endswith("_extra_state")}
+            state_dict = {key: value for key, value in state_dict.items() if not is_module_extra_state(key)}
         # MoE adapters return non-contiguous views; safetensors.save rejects those.
         _materialize_to_hf_views_for_save(state_dict)
         # Build the consolidated model.safetensors.index.json if needed
@@ -1388,7 +1388,7 @@ class Checkpointer:
         applied_key_aliases: dict[str, str] = {}
         checkpoint_metadata = {}
         checkpoint_metadata_keys: set[str] = set()
-        extra_state_keys = sorted(key for key in state_dict if key.endswith("_extra_state"))
+        extra_state_keys = sorted(key for key in state_dict if is_module_extra_state(key))
         preserved_extra_state = {}
         shared_parameter_names = (
             _get_shared_parameter_names(model_state.model) if is_init_step and uses_standard_hf_state_dict else []
@@ -1513,7 +1513,7 @@ class Checkpointer:
             # silently export a partial model. lm_head is never a false positive here: it is
             # only popped from state_dict when it is also absent from the checkpoint.
             unmatched_checkpoint_keys = sorted(
-                key for key in checkpoint_metadata_keys if key not in state_dict and not key.endswith("_extra_state")
+                key for key in checkpoint_metadata_keys if key not in state_dict and not is_module_extra_state(key)
             )
             if unmatched_checkpoint_keys:
                 raise RuntimeError(
@@ -1558,8 +1558,8 @@ class Checkpointer:
             paramwrapper_layout_hint=_read_paramwrapper_layout_metadata(model_path),
         )
         adapter_complete = time.monotonic()
-        expected_keys_for_diff = {k for k in expected_keys if not k.endswith("_extra_state")}
-        loaded_keys_for_diff = {k for k in state_dict if not k.endswith("_extra_state")}
+        expected_keys_for_diff = {k for k in expected_keys if not is_module_extra_state(k)}
+        loaded_keys_for_diff = {k for k in state_dict if not is_module_extra_state(k)}
         # MoE experts load in-place via strided views into model storage (DCP writes through
         # them), so they are absent from the returned state_dict but ARE loaded. The adapter
         # tracks them (reset + populated entirely inside from_hf); count them as loaded for the
@@ -2374,7 +2374,11 @@ fi
                 fqn_to_file_index_mapping[fqn] = fqn_to_file_index_mapping.get(fqn, default_index)
         # OSFT factors (``*.osft_*``, see _peft.osft.OSFT_KEY_MARKER) stay in the resumable checkpoint only;
         # the HF export carries each OSFT layer's merged dense ``weight`` instead.
-        return {fqn: idx for fqn, idx in fqn_to_file_index_mapping.items() if ".osft_" not in fqn}
+        return {
+            fqn: idx
+            for fqn, idx in fqn_to_file_index_mapping.items()
+            if ".osft_" not in fqn and not is_module_extra_state(fqn)
+        }
 
     def _maybe_build_original_dtype_mapping(
         self, model_state: ModelState, state_dict: dict[str, torch.Tensor]
@@ -3266,7 +3270,9 @@ def _maybe_adapt_state_dict_to_hf(
     """
     adapter = getattr(unwrap_ddp_model(model_part), "state_dict_adapter", None)
     if adapter:
-        return adapter.to_hf(state_dict, exclude_key_regex=r".*_extra_state.*", quantization=quantization, **kwargs)
+        return adapter.to_hf(
+            state_dict, exclude_key_regex=MODULE_EXTRA_STATE_REGEX, quantization=quantization, **kwargs
+        )
     return state_dict
 
 

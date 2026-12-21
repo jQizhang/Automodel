@@ -21,11 +21,13 @@ from unittest.mock import patch
 import pytest
 import torch
 from peft import PeftModel
+from safetensors.torch import load_file
 from transformers import AutoModelForCausalLM, PreTrainedModel
 
 from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig
+from nemo_automodel.components.checkpoint.hf_export import export_hf_weights
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.llama.model import LlamaForCausalLM
 from nemo_automodel.components.models.qwen2.model import Qwen2ForCausalLM
@@ -121,6 +123,10 @@ def test_native_hf_checkpoint_weight_gradient_and_export_parity(tmp_path: Path, 
     for name, parameter in model.named_parameters():
         torch.testing.assert_close(parameter, reference_parameters[name], atol=2e-6, rtol=2e-5)
 
+    streamed = dict(export_hf_weights(model))
+    assert list(streamed) == list(model.state_dict())
+    for key, value in reference.state_dict().items():
+        torch.testing.assert_close(streamed[key], value, atol=2e-6, rtol=2e-5)
     checkpointer.save_model(model, str(tmp_path / "saved"))
     exported = AutoModelForCausalLM.from_pretrained(tmp_path / "saved/model/consolidated").eval()
     for name, value in model.state_dict().items():
@@ -162,3 +168,21 @@ def test_native_hf_peft_export_and_reload(tmp_path: Path, model_pair, tie_word_e
     assert apply_lora_to_linear_modules(reloaded, peft_config) == 2
     checkpointer.load_model(reloaded, str(tmp_path / "peft/model"))
     torch.testing.assert_close(reloaded(input_ids=input_ids, use_cache=False).logits, expected, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.parametrize("tie_word_embeddings", [False])
+def test_module_metadata_and_persistent_buffer(model_pair, tmp_path, tie_word_embeddings):
+    model, _, checkpointer = model_pair
+    model.register_buffer("keep_extra_state", torch.tensor([12345]))
+    model.model.register_buffer("_extra_state", torch.empty(0, dtype=torch.uint8))
+    streamed = dict(export_hf_weights(model, dtype=torch.bfloat16))
+    assert "model._extra_state" not in streamed
+    assert streamed["keep_extra_state"].item() == 12345
+    assert streamed["keep_extra_state"].dtype == torch.int64
+    assert streamed["lm_head.weight"].dtype == torch.bfloat16
+    checkpointer.save_model(model, str(tmp_path / "buffers"))
+    stored = {}
+    for path in (tmp_path / "buffers/model/consolidated").glob("*.safetensors"):
+        stored.update(load_file(path))
+    assert "model._extra_state" not in stored
+    torch.testing.assert_close(stored["keep_extra_state"], streamed["keep_extra_state"])

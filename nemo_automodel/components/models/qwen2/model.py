@@ -29,7 +29,7 @@ model:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Union
+from typing import Callable, ClassVar, Literal, Union
 
 import torch
 import torch.nn as nn
@@ -556,6 +556,7 @@ class Qwen2ForCausalLM(HFCheckpointingMixin, Qwen2PreTrainedModel):
     class ModelCapabilities:
         """Declared parallelism capabilities for this model class."""
 
+        hf_export_layout: ClassVar[Literal["identity"]] = "identity"
         supports_tp: bool = True
         supports_cp: bool = True
         supports_pp: bool = True

@@ -108,7 +108,10 @@ from nemo_automodel.components.utils.model_utils import (
     parse_freeze_config,
     print_trainable_parameters,
 )
-from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
+from nemo_automodel.shared.parameter_names import (
+    canonical_parameter_fqn,
+    is_module_extra_state,
+)
 from nemo_automodel.shared.tied_weights import ensure_tied_lm_head
 from nemo_automodel.shared.utils import dtype_from_str
 
@@ -857,11 +860,10 @@ def apply_model_infrastructure(
     if get_hf_state_dict_keys is not None:
         pre_shard_hf_state_dict_keys = get_hf_state_dict_keys(model.state_dict())
     else:
-        pre_shard_hf_state_dict_keys = [
-            key
-            for key in _maybe_adapt_state_dict_to_hf(model, model.state_dict(), quantization=False)
-            if not key.endswith("_extra_state")
-        ]
+        pre_shard_hf_state_dict_keys = list(
+            _maybe_adapt_state_dict_to_hf(model, model.state_dict(), quantization=False)
+        )
+    pre_shard_hf_state_dict_keys = [key for key in pre_shard_hf_state_dict_keys if not is_module_extra_state(key)]
 
     # Rebind trainability after model surgery and before DDP/FSDP capture.
     if osft_config is not None:

@@ -14,6 +14,7 @@
 
 from unittest.mock import Mock, patch
 
+import pytest
 import torch
 
 from nemo_automodel.components.models.common import BackendConfig
@@ -487,3 +488,54 @@ class TestDeepSeekV4StateDictAdapterMTPRoundTrip:
             assert hf_key == f"mtp.1.{expected_suffix}", (
                 f"unexpected key {hf_key!r} for internal suffix {internal_suffix!r}"
             )
+
+
+def test_stream_hf_weights_matches_v4_layout_and_protects_gate():
+    from nemo_automodel.components.checkpoint.hf_export import export_hf_weights
+
+    class TextModel(torch.nn.Module):
+        class ModelCapabilities:
+            hf_export_layout = "adapter"
+
+        def state_dict(self, **kwargs):
+            return state
+
+    model = TextModel()
+    model.state_dict_adapter = _make_adapter(num_hash_layers=1)
+    bias = torch.tensor([1.0009765625])
+    experts = torch.arange(4 * 3 * 4, dtype=torch.float32).view(4, 3, 4)
+    state = {
+        "_extra_state": None,
+        "model.layers.0.mlp.gate.e_score_correction_bias": bias,
+        "model.layers.1.mlp.gate.e_score_correction_bias": bias,
+        "model.layers.1.attn_hc.base": bias,
+        "model.layers.1.mlp.experts.gate_and_up_projs": experts,
+        "model.layers.1.mlp.experts.down_projs": experts[:, :, :2].transpose(1, 2),
+    }
+    stream = dict(export_hf_weights(model, dtype=torch.bfloat16))
+    exported = model.state_dict_adapter.to_hf({k: v for k, v in state.items() if v is not None})
+    assert list(stream) == list(exported)
+    assert "layers.0.ffn.gate.bias" not in stream
+    protected = {"layers.1.ffn.gate.bias", "layers.1.hc_attn_base"}
+    assert model.state_dict_adapter.forced_hf_dtype_mapping(exported) == dict.fromkeys(protected, "float32")
+    for key in protected:
+        torch.testing.assert_close(stream[key], bias, atol=0, rtol=0)
+    for i in range(4):
+        prefix = f"layers.1.ffn.experts.{i}"
+        for proj, expected in (("w1", experts[i, :, :2].T), ("w3", experts[i, :, 2:].T), ("w2", experts[i, :, :2])):
+            actual = stream[f"{prefix}.{proj}.weight"]
+            assert actual.is_contiguous()
+            torch.testing.assert_close(actual, expected.bfloat16())
+    state["model.layers.1.mlp.gate.e_score_correction_bias"] = bias.bfloat16()
+    with pytest.raises(ValueError, match="requires FP32"):
+        export_hf_weights(model)
+    state["model.layers.1.mlp.gate.e_score_correction_bias"] = bias
+    state["layers.1.ffn.gate.bias"] = bias
+    with pytest.raises(ValueError, match="Duplicate HF key"):
+        list(export_hf_weights(model))
+    with patch.object(model.state_dict_adapter, "_checkpoint_num_hash_layers", return_value=2):
+        with pytest.raises(ValueError, match="num_hash_layers"):
+            export_hf_weights(model)
+    del model.state_dict_adapter
+    with pytest.raises(ValueError, match="missing adapter"):
+        export_hf_weights(model)

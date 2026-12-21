@@ -46,7 +46,7 @@ import math
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Any, Union
+from typing import Any, ClassVar, Literal, Union
 
 import torch
 import torch.nn as nn
@@ -1239,6 +1239,7 @@ class DeepseekV4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
     class ModelCapabilities:
         """Declared parallelism capabilities for this model class."""
 
+        hf_export_layout: ClassVar[Literal["adapter"]] = "adapter"
         supports_tp: bool = False
         # CP is supported with the Miles-style TileLang attention path; the runtime
         # gate in ``_transformers/capabilities.py`` restricts it to ``attn='tilelang'``.

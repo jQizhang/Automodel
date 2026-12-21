@@ -32,3 +32,11 @@ def canonical_parameter_fqn(name: str) -> str:
         The logical parameter name without checkpoint-wrapper components.
     """
     return name.replace(_CHECKPOINT_PREFIX, "")
+
+
+MODULE_EXTRA_STATE_REGEX = r"^(?:.*\.)?_extra_state\Z"
+
+
+def is_module_extra_state(fqn: str) -> bool:
+    """Match the exact leaf PyTorch uses for get_extra_state()."""
+    return fqn.rpartition(".")[2] == "_extra_state"

@@ -53,6 +53,7 @@ import torch
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 
+from nemo_automodel.components.checkpoint.hf_export import _ExportRules
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.distributed.init_utils import get_world_size_safe
 from nemo_automodel.components.models.common import BackendConfig
@@ -204,7 +205,7 @@ _PEFT_MODULES_FROM_HF = {hf: native for native, hf in _PEFT_MODULES_TO_HF.items(
 
 
 class _HashBiasScope(enum.Enum):
-    """Key-format scope for :meth:`DeepSeekV4StateDictAdapter._drop_hash_layer_gate_bias`."""
+    """Names used before and after routing bias conversion."""
 
     INTERNAL = re.compile(r"^model\.layers\.(\d+)\.mlp\.gate\.e_score_correction_bias$")
     HF = re.compile(r"^layers\.(\d+)\.ffn\.gate\.bias$")
@@ -587,21 +588,20 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
         Splits stacked expert weights back to per-expert w1/w2/w3 tensors,
         applies key renaming in reverse, and optionally quantizes to FP8.
         """
-        state_dict = self._drop_hash_layer_gate_bias(state_dict, _HashBiasScope.INTERNAL)
+        hash_layers = self._hash_layer_count()
 
         hf_state_dict: dict[str, Any] = {}
 
         for fqn, tensor in state_dict.items():
+            if self._is_hash_bias(fqn, hash_layers):
+                continue
             converted = self.convert_single_tensor_to_hf(
                 fqn, tensor, exclude_key_regex=exclude_key_regex, quantization=quantization, **kwargs
             )
             for hf_key, hf_val in converted:
-                hf_state_dict[hf_key] = hf_val
-
-        # Belt-and-suspenders: re-run the hash-layer bias filter on the HF-side
-        # keys in case any intermediate step emitted them in HF format directly
-        # (observed in practice during DCP load even after the internal-side drop).
-        hf_state_dict = self._drop_hash_layer_gate_bias(hf_state_dict, _HashBiasScope.HF)
+                # DCP may supply a bias already in HF format.
+                if not self._is_hash_bias(hf_key, hash_layers):
+                    hf_state_dict[hf_key] = hf_val
         return hf_state_dict
 
     def _checkpoint_num_hash_layers(self) -> int:
@@ -630,39 +630,43 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
             return 0
         return int(data.get("num_hash_layers", 0) or 0)
 
-    def _drop_hash_layer_gate_bias(self, state_dict: dict[str, Any], scope: "_HashBiasScope") -> dict[str, Any]:
-        """The first ``num_hash_layers`` layers use hash-clustering routing and
-        their HF checkpoint has no ``ffn.gate.bias`` / ``e_score_correction_bias``
-        tensor.  The model side, however, creates the bias parameter uniformly
-        for every layer (Automodel's generic Gate always materializes it when
-        ``gate_bias_update_factor > 0``).  Drop those bias keys before load so
-        DCP does not raise ``Missing key in checkpoint state_dict`` for them.
+    def _hash_layer_count(self) -> int:
+        # Visual tokens use score-based routing even in hash layers.
+        if getattr(self.config, "vision_n_layers", 0):
+            return 0
+        count = self._checkpoint_num_hash_layers()
+        return count if count > 0 else int(getattr(self.config, "num_hash_layers", 0) or 0)
 
-        ``scope`` selects which key format to match — the pre-rename internal
-        form (``model.layers.{i}.mlp.gate.e_score_correction_bias``) or the
-        post-rename HF form (``layers.{i}.ffn.gate.bias``).
-        """
-        # Vision checkpoints include a normal text correction bias even in
-        # hash layers because visual tokens in those layers route by scores.
-        if int(getattr(self.config, "vision_n_layers", 0) or 0) > 0:
-            return state_dict
+    @staticmethod
+    def _is_hash_bias(key: str, count: int) -> bool:
+        if count <= 0:
+            return False
+        for scope in _HashBiasScope:
+            match = scope.value.fullmatch(key)
+            if match:
+                return int(match[1]) < count
+        return False
 
-        # Prefer the checkpoint's own num_hash_layers over the (possibly YAML
-        # overridden) model config — we need to match the on-disk layout.
-        num_hash_layers = self._checkpoint_num_hash_layers()
-        if num_hash_layers <= 0:
-            num_hash_layers = int(getattr(self.config, "num_hash_layers", 0) or 0)
-        if num_hash_layers <= 0:
-            return state_dict
-        hash_layer_ids = {str(i) for i in range(num_hash_layers)}
-        pat = scope.value
-        filtered: dict[str, Any] = {}
-        for key, value in state_dict.items():
-            m = pat.match(key)
-            if m is not None and m.group(1) in hash_layer_ids:
-                continue
-            filtered[key] = value
-        return filtered
+    def _requires_fp32(self, key: str) -> bool:
+        if key.startswith("model."):
+            key = self._internal_key_to_hf(key)
+        return bool(re.fullmatch(r"layers\.\d+\.(ffn\.gate\.bias|hc_(attn|ffn)_(base|scale))", key))
+
+    def forced_hf_dtype_mapping(self, state_dict: dict[str, Any]) -> dict[str, str]:
+        """Preserve full-precision routing and hyper-connection state in HF files."""
+        return {key: "float32" for key in state_dict if self._requires_fp32(key)}
+
+    def _hf_export_rules(self) -> _ExportRules:
+        if self.expert_storage_format != "bf16" or getattr(self.config, "vision_n_layers", 0):
+            raise ValueError("Streaming V4 export requires non-quantized text weights")
+        count = self._hash_layer_count()
+        if count != int(self.config.num_hash_layers or 0):
+            raise ValueError("Mismatched checkpoint and runtime num_hash_layers")
+        return _ExportRules(
+            convert=self.convert_single_tensor_to_hf,
+            drop=lambda key: self._is_hash_bias(key, count),
+            requires_fp32=self._requires_fp32,
+        )
 
     # Internal -> HF name table (inverse of _HF_TO_INTERNAL_RENAMES)
     _INTERNAL_TO_HF_RENAMES: list[tuple[re.Pattern, str]] = [
