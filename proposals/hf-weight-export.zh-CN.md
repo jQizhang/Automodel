@@ -2,38 +2,47 @@
 
 **设计提案 · 中文评审稿**　本文讨论 AutoModel 如何让 HF checkpoint 和在线权重更新共用一套模型转换规则。
 
-强化学习每轮更新策略后，都要把新权重交给推理引擎，这一步叫作 **refit**。如果每轮都先写一份 Hugging Face（HF）checkpoint，再让推理引擎从磁盘加载，就会重复读写整个模型。直接传输可以省掉这部分开销，但发送方仍要知道每个权重在 HF 中叫什么、如何排列、需要什么精度。
+强化学习每轮更新策略后，都要把新权重交给推理引擎，这一步叫作 **refit**。直接传输权重可以省去反复写入和读取 Hugging Face（HF）checkpoint 的开销。难点在于，AutoModel 在保存文件时已经处理了模块内部状态和参数精度，在线更新却需要调用方重新判断这两件事。
 
-**建议由 AutoModel 提供 `export_hf_weights(model, weights)`。** 下游按需收集训练权重，AutoModel 逐项产出 HF 权重，下游边接收边发送。保存 checkpoint 和在线 refit 共用模型的转换规则，两者仍可选择不同的权重集合和目标精度。
+## 1. 为什么需要统一导出
 
-首版由调用方负责聚合分片，AutoModel 只转换已经满足布局要求的输入。即使普通权重使用 BF16，模型明确要求 FP32 的参数也要以 FP32 传到接收端。
+### 1.1 多发一个 `_extra_state`，首次 refit 就会失败
 
-## 1. 从一个训练张量到四个推理权重
+在一次 Qwen2.5-Math-1.5B-Instruct 训练中，使用 AutoModel 原生实现（`force_hf=false`）和 Transformer Engine（TE）注意力时，vLLM 在第一次 refit 拒绝了 `layers.0.self_attn.attn_module` 下的状态。训练未能完成第一步。
 
-以 DeepSeek V4 的非量化专家权重为例。训练时，为了批量计算，多个专家的 gate 和 up 投影合并存放。HF 文件里，每个专家各有一份 `w1.weight` 和 `w3.weight`。假设只有两个专家，隐藏维度为 4，中间维度为 3，[现有适配器的拆分过程](../nemo_automodel/components/models/deepseek_v4/state_dict_adapter.py#L1145-L1162)如下。
+PyTorch 的 `state_dict()` 除了模型权重，还可能包含模块为恢复训练而保存的内部状态。以同一层注意力为例，两个键的用途不同。
 
-```mermaid
-flowchart TB
-    W["训练权重 gate_and_up_projs<br/>形状 2 × 4 × 6"]
-    W --> A["专家 0 · 4 × 6"]
-    W --> B["专家 1 · 4 × 6"]
-    A -->|左半部分转置| A1["0.w1.weight<br/>3 × 4"]
-    A -->|右半部分转置| A3["0.w3.weight<br/>3 × 4"]
-    B -->|左半部分转置| B1["1.w1.weight<br/>3 × 4"]
-    B -->|右半部分转置| B3["1.w3.weight<br/>3 × 4"]
-    classDef src fill:#eaf2ff,stroke:#416ca4,color:#153e72
-    classDef out fill:#e7f6ee,stroke:#20865b,color:#124c35
-    class W src
-    class A1,A3,B1,B3 out
-```
+| 训练侧的键（省略层号） | 含义 | HF 导出行为 |
+| --- | --- | --- |
+| `self_attn.q_proj.weight` | 推理所需的投影权重 | 保留 |
+| `self_attn.attn_module._extra_state` | TE 模块内部状态 | 跳过，即使值是张量 |
 
-图中省略了层名前缀。第一个输出的完整名称是 `layers.0.ffn.experts.0.w1.weight`。输入和全部输出各有 48 个元素，接收端却需要四条独立的名称、形状和精度记录。**如果发送前按训练参数建表，第一项就会与实际发送内容不符。**
+为什么保存文件能成功，直接更新却会失败？AutoModel [保存 safetensors 时](../nemo_automodel/components/checkpoint/checkpointing.py#L828-L835)会在模型转换后过滤内部状态。旧版在线路径把过滤条件交给了状态字典适配器（`StateDictAdapter`）。这个 Qwen2 实现的权重名称和布局已经符合 HF 要求，没有适配器，过滤也随之跳过。vLLM 在自己的模型里找不到对应的 TE 模块。
 
-还有些输入应产生零个输出。例如，DeepSeek V4 纯文本模型的哈希路由层在训练侧有偏置，HF 文件里没有对应项。现有 [`to_hf()`](../nemo_automodel/components/models/deepseek_v4/state_dict_adapter.py#L578-L605) 在遍历前后都执行过滤，单独调用 [`convert_single_tensor_to_hf()`](../nemo_automodel/components/models/deepseek_v4/state_dict_adapter.py#L762-L815) 会绕过这两道检查。
+**这次故障已在调用方修复。** AutoModel 仍需要提供一条对所有模型生效的规则，无论是否有适配器，模块内部状态都不应进入 HF 权重流或接收端的元数据表。
 
-这两个例子说明，AutoModel 需要同时决定哪些键可以导出，以及每个输入对应哪些 HF 输出。调用方只要按输出建表，就能得到正确的接收缓冲区数量和大小。
+### 1.2 训练参数都是 FP32，哪些权重应该按 FP32 导出？
+
+假设推理引擎以 BF16 加载普通投影，路由校正偏置和部分 mHC 参数需要 FP32。不同训练配置下，导出器看到的参数类型可能如下。
+
+| 参数 | FusedAdam 配独立 FP32 主权重 | AdamW 路径 | 两种配置期望发送的类型 |
+| --- | --- | --- | --- |
+| `q_proj.weight` | BF16 | FP32 | BF16 |
+| `e_score_correction_bias` | FP32 | FP32 | FP32 |
+| `hc_attn_base` | FP32 | FP32 | FP32 |
+| 词表索引 `d2t` | 整数 | 整数 | 原整数类型 |
+
+表中的差别来自加载模型时对参数存储精度的选择。使用带独立 FP32 主权重的 FusedAdam 时，普通模型参数可以按 BF16 存储。示例中的 AdamW 配置直接用 FP32 存储模型参数。AdamW 本身不会强制转换参数类型。
+
+在后一种配置中，仅凭当前 dtype 无法区分前三行。全部发送 FP32 会让普通投影的传输量翻倍。全部转成 BF16 则会让敏感参数丢失精度。例如，FP32 的 `1.0009765625` 经过 BF16 舍入会变成 `1.0`，接收端再转回 FP32 也无法恢复。
+
+[文件导出](../nemo_automodel/components/checkpoint/checkpointing.py#L2379-L2421)可以参考原始 HF 文件头和模型声明的精度要求。在线路径若单独维护参数名白名单，还要跟踪每个模型的重命名规则。例如，AutoModel 会把 [DeepSeek V4 的路由偏置](../nemo_automodel/components/models/deepseek_v4/state_dict_adapter.py#L710-L715)从 `mlp.gate.e_score_correction_bias` 改名为 `ffn.gate.bias`。如果在转换后只匹配最后一段 `e_score_correction_bias`，这项保护就会失效。
+
+**这里描述的是精度风险。** 舍入损失可以直接验证，尚未据此确认某次训练出现了数值回归。
 
 ## 2. AutoModel 如何复用现有的 checkpoint 逻辑
+
+建议由 AutoModel 提供 `export_hf_weights(model, weights)`。它决定哪些状态可以导出、每项对应哪些 HF 权重，以及每个输出应使用的精度。调用方负责按需聚合和发送，接收端按每项声明的 dtype 加载。
 
 [现有 Checkpointer](../nemo_automodel/components/checkpoint/checkpointing.py#L810-L836) 先收集模型状态，用适配器转换名称和布局，再补齐文件需要的额外张量，过滤模块内部状态，最后准备分片索引和精度表。保存文件时可以查看整份状态字典。在线更新时，调用方希望处理完一层就能发送并释放这一层的缓冲区。
 
@@ -62,7 +71,32 @@ flowchart TB
 | [`StateDictAdapter`](../nemo_automodel/components/checkpoint/state_dict_adapter.py#L114-L158) 及模型实现 | 让支持流式转换的适配器共用过滤、重命名、拆分和转置逻辑 | 依赖多个输入的模型仍可使用整表 `to_hf()` |
 | [精度映射逻辑](../nemo_automodel/components/checkpoint/checkpointing.py#L322-L344) | 抽出按 HF 名称解析模型精度要求的本地逻辑，供文件和在线导出调用 | 文件的最终保存精度与在线传输精度分别配置 |
 
-例如，DeepSeek V4 适配器收到路由偏置时，根据层号决定是否跳过该项。收到融合专家权重时，调用已有的拆分函数。整表和流式入口都执行这两条规则，调用方无需识别层类型或专家布局。
+### 复用现有的专家拆分逻辑
+
+AutoModel 的 DeepSeek V4 适配器[已经支持拆分非量化专家权重](../nemo_automodel/components/models/deepseek_v4/state_dict_adapter.py#L1145-L1162)。这里用它说明为什么要按 **HF 输出** 生成元数据。训练时，多个专家的 gate 和 up 投影合并存放。HF 文件里，每个专家各有一份 `w1.weight` 和 `w3.weight`。下图用两个专家、隐藏维度 4、中间维度 3 演示现有转换。
+
+```mermaid
+flowchart TB
+    W["训练权重 gate_and_up_projs<br/>形状 2 × 4 × 6"]
+    W --> A["专家 0 · 4 × 6"]
+    W --> B["专家 1 · 4 × 6"]
+    A -->|左半部分转置| A1["0.w1.weight<br/>3 × 4"]
+    A -->|右半部分转置| A3["0.w3.weight<br/>3 × 4"]
+    B -->|左半部分转置| B1["1.w1.weight<br/>3 × 4"]
+    B -->|右半部分转置| B3["1.w3.weight<br/>3 × 4"]
+    classDef src fill:#eaf2ff,stroke:#416ca4,color:#153e72
+    classDef out fill:#e7f6ee,stroke:#20865b,color:#124c35
+    class W src
+    class A1,A3,B1,B3 out
+```
+
+图中省略了层名前缀。第一个输出的完整名称是 `layers.0.ffn.experts.0.w1.weight`。转换前后都是 48 个元素，但接收端需要四条独立的名称、形状和精度记录。流式入口只需复用这个拆分函数，按输出顺序建表。
+
+### 统一整表与逐项转换的过滤规则
+
+同一适配器还有一处需要调整。DeepSeek V4 纯文本模型的哈希路由层在训练侧有偏置，HF 文件里没有对应项。现有 [`to_hf()`](../nemo_automodel/components/models/deepseek_v4/state_dict_adapter.py#L578-L605) 在遍历前后都执行过滤，单独调用 [`convert_single_tensor_to_hf()`](../nemo_automodel/components/models/deepseek_v4/state_dict_adapter.py#L762-L815) 会绕过这两道检查。
+
+建议把按层号识别偏置的逻辑提取为共用判断，覆盖训练侧和 HF 侧两种名称。整表和逐项转换都应跳过哈希层偏置，保留普通层的同名参数。与通用的 `_extra_state` 过滤不同，这条规则由模型适配器维护。
 
 ## 3. 调用方如何使用流式接口
 
@@ -88,7 +122,7 @@ def get_hf_dtype_mapping(
 
 ### 权重流如何转换
 
-- **输入。** `model` 提供模型配置和适配器。导出器只遍历一次 `weights`，不会再次读取 `model.state_dict()`。首版要求每一项都是当前转换所需的完整逻辑张量。例如，第 1 节的输入必须包含该层全部专家，并按全局专家编号排列。调用方负责满足这一前提，导出器对可识别的分片或形状错误明确报错。
+- **输入。** `model` 提供模型配置和适配器。导出器只遍历一次 `weights`，不会再次读取 `model.state_dict()`。首版要求每一项都是当前转换所需的完整逻辑张量。例如，第 2 节的融合专家张量必须包含该层全部专家，并按全局专家编号排列。调用方负责满足这一前提，导出器对可识别的分片或形状错误明确报错。
 - **过滤。** 状态字典可能包含非张量对象，因此输入值声明为 `object`。叶子名恰为 `_extra_state` 的项跳过，其他非张量值报错并标明键名。无适配器且已确认符合 HF 布局的模型直接透传。模型专属过滤由适配器负责。
 - **输出。** 按输入顺序及适配器的拆分顺序产出零到多项，重复 HF 键报错。未传精度表时保留转换结果的 dtype。提供精度表时，每个输出按最终 HF 名称查表，缺项或与模型强制要求冲突时直接报错。导出器不修改训练参数，不自行发起通信，也不缓存整份权重。
 - **生命周期。** 输出可能与输入共享存储。异步发送时，调用方应先复制输出，或等发送完成后再复用输入缓冲区、撤销 LoRA 合并。
@@ -122,20 +156,9 @@ for spec, (name, tensor) in zip(expected, outputs, strict=True):
 
 缓存只保存名称、形状、顺序和 dtype。模型布局、权重集合、源精度、参考文件或接收端要求变化时需要重建。分布式调用方负责在发送前核对各参与方的收发约定，并在任一进程出错时协调终止本轮更新。
 
-## 4. 普通权重用 BF16，哪些参数要保留 FP32？
+## 4. 如何为每个 HF 输出确定精度
 
-假设接收端以 BF16 加载普通投影，并要求路由偏置和部分 mHC 参数保留 FP32。同一模型在两种训练配置下可能有不同的存储方式。
-
-| 参数 | FusedAdam 配独立 FP32 主权重 | AdamW 路径 | 两种配置期望发送的类型 |
-| --- | --- | --- | --- |
-| `q_proj.weight` | BF16 | FP32 | BF16 |
-| `e_score_correction_bias` | FP32 | FP32 | FP32 |
-| `hc_attn_base` | FP32 | FP32 | FP32 |
-| 词表索引 `d2t` | 整数 | 整数 | 原整数类型 |
-
-表中的差别来自加载模型时对参数存储精度的选择。AdamW 本身不会强制改变参数类型。在这个例子里，AdamW 路径的浮点张量全是 FP32，AutoModel 无法单凭当前 dtype 区分前三行。全部传 FP32 会让普通投影的传输量翻倍，全部转成 BF16 又会损失敏感参数的精度。
-
-**建议按最终 HF 键生成精度表，并保留模型对原始参数的判断。** 例如 [DeepSeek V4 的路由偏置](../nemo_automodel/components/models/deepseek_v4/state_dict_adapter.py#L710-L715) 会从 `mlp.gate.e_score_correction_bias` 改名为 `ffn.gate.bias`。适配器应按完整 HF 路径声明精度要求。若现有规则使用训练侧名称，就先用相同的重命名规则转换它，再与输出键匹配。仅凭最后一段 `bias` 无法可靠识别路由偏置。
+对于第 1 节的路由偏置，适配器应将 FP32 要求关联到完整的 HF 输出名，如 `layers.3.ffn.gate.bias`。若现有规则使用训练侧名称，就先用相同的重命名规则转换它，再与输出键匹配。仅凭最后一段 `bias` 无法可靠识别路由偏置。
 
 `get_hf_dtype_mapping()` 的输入是转换后的 HF 元数据。首版建议按以下顺序决定每一项的传输精度。
 
@@ -145,7 +168,7 @@ for spec, (name, tensor) in zip(expected, outputs, strict=True):
 
 [现有 Checkpointer](../nemo_automodel/components/checkpoint/checkpointing.py#L2379-L2421) 已能读取参考文件并应用适配器覆盖项。可以复用其中的本地映射逻辑，跨进程汇总仍由调用方负责。[Nemotron V3](../nemo_automodel/components/models/nemotron_v3/state_dict_adapter.py#L402-L410) 按参数名声明敏感项，[DeepSeek V4.1](../nemo_automodel/components/models/deepseek_v41/state_dict_adapter.py#L639-L654) 则根据当前 FP32 存储生成覆盖项。后者在全 FP32 训练时会覆盖普通权重，首版保留这些覆盖，待模型提供更精确的规则后再优化传输量。[离线文件合并的精度策略](../nemo_automodel/components/checkpoint/_backports/consolidate_hf_safetensors.py#L139-L186)维持原状。
 
-**接收端也要验证数值。** AutoModel 应为每个输出提供明确的 dtype。调用方在分桶、传输和加载时都应保留该类型。以路由偏置为例，如果中途把 FP32 的 `1.0009765625` 转成 BF16，数值会变成 `1.0`。即使接收端再写入 FP32 缓冲区，丢失的精度也无法恢复。
+**接收端也要验证数值。** 调用方在分桶、传输和加载时都应保留每项声明的 dtype。验收时用第 1 节的舍入样例对照发送前后的值，才能发现中途降精度又转回 FP32 的情况。
 
 ## 5. 首版范围与验收
 
@@ -160,7 +183,7 @@ for spec, (name, tensor) in zip(expected, outputs, strict=True):
 
 建议按三个阶段验收，每个阶段通过后再替换对应的下游逻辑。
 
-1. **AutoModel 验证模型语义。** 对相同权重集合、布局和精度，比较流式输出与 HF 文件中每个键的形状、类型和数值。用第 1 节的例子逐项检查四个输出的转置、专家编号和顺序。验证哈希层偏置被过滤、正常层偏置保留。覆盖重复键、缺失映射和不支持的模型。
+1. **AutoModel 验证模型语义。** 对相同权重集合、布局和精度，比较流式输出与 HF 文件中每个键的形状、类型和数值。分别验证带适配器和不带适配器的模型均跳过根级及嵌套的 `_extra_state`，并保留合法键 `keep_extra_state`。用第 2 节的例子逐项检查四个输出的转置、专家编号和顺序。验证哈希层偏置被过滤、正常层偏置保留。覆盖重复键、缺失映射和不支持的模型。
 2. **下游验证在线更新。** 用 Qwen3-0.6B 运行两步 GRPO，检查首次同步和再次更新。另用混合精度样例验证两种训练存储方式，在接收端直接比较敏感项的值，确认未发生中途舍入。LoRA 和 draft 各自验证后再启用。
 3. **验证流式行为与开销。** 证实消费首个输出时无需读取下一层，第二轮能读到更新后的参数。对比接入前后的聚合次数、峰值显存、传输字节数和 refit 耗时，检查是否多做了一轮聚合或保留了整份模型副本。
 
@@ -174,4 +197,5 @@ for spec, (name, tensor) in zip(expected, outputs, strict=True):
 - Megatron-Bridge 的 [HF 权重导出](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/a89b593f49059f0ec0213fdaeac072c6b545c12d/src/megatron/bridge/models/conversion/auto_bridge.py#L864-L892)支持传入预先构建的转换任务，并提供[独立的 LoRA 导出入口](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/a89b593f49059f0ec0213fdaeac072c6b545c12d/src/megatron/bridge/models/conversion/auto_bridge.py#L1112-L1127)。
 - [TorchTitan 的 MoE 适配器](https://github.com/pytorch/torchtitan/blob/78e711b483c3bdd2085d59c6f399cd03500f328e/torchtitan/models/common/moe/state_dict_adapter.py#L109-L178)展示了如何根据分片布局确定本地专家的全局编号。
 - [PyTorch FSDP 的状态字典选项](https://github.com/pytorch/pytorch/blob/010e007f61122d407d7b65a91e5018bde694ec51/torch/distributed/checkpoint/state_dict.py#L94-L110)说明了聚合完整张量和卸载到 CPU 对各进程持有的权重有何影响。
-- NeMo RL 的[模型加载配置](https://github.com/NVIDIA-NeMo/RL/blob/5899dfc7cd213815b155b1615b5215094f9b9943/nemo_rl/models/automodel/setup.py#L794-L812)和[两步 GRPO 测试](https://github.com/NVIDIA-NeMo/RL/blob/5899dfc7cd213815b155b1615b5215094f9b9943/tests/functional/L1_Functional_Tests_AutoModel.sh#L39-L44)分别对应第 4 节的存储精度示例和第 5 节的在线验收场景。
+- NeMo RL 的[旧版转换入口](https://github.com/NVIDIA-NeMo/RL/blob/8532444a5e916f1a6af7ded3a3b59e123a3e4133/nemo_rl/models/policy/workers/automodel_policy_worker.py#L597-L618)和[修复 #5855](https://github.com/NVIDIA-NeMo/RL/pull/5855)记录了模块状态进入 refit 的原因及修复方式。[两步 GRPO 测试](https://github.com/NVIDIA-NeMo/RL/blob/5899dfc7cd213815b155b1615b5215094f9b9943/tests/functional/L1_Functional_Tests_AutoModel.sh#L39-L44)可用于回归验证。
+- NeMo RL 的[模型加载配置](https://github.com/NVIDIA-NeMo/RL/blob/5899dfc7cd213815b155b1615b5215094f9b9943/nemo_rl/models/automodel/setup.py#L794-L812)和[在线精度选择](https://github.com/NVIDIA-NeMo/RL/blob/5899dfc7cd213815b155b1615b5215094f9b9943/nemo_rl/models/policy/workers/automodel_policy_worker.py#L252-L285)分别展示了第 1 节中的参数存储选择和按名称保留 FP32 的做法。
